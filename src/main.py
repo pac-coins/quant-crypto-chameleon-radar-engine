@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import signal
 import time
@@ -1082,7 +1083,7 @@ class QuantOrchestrator:
 
             min_score_override = (
                 int(va_cfg.min_score_to_record)
-                if (va_cfg.record_all_l4_inspected and ob is not None)
+                if (va_cfg.record_all_l4_inspected and ob is not None and ob.ob_valid)
                 else None
             )
             sig: RadarSignal | None = score_and_build_signal(
@@ -1119,7 +1120,9 @@ class QuantOrchestrator:
         resolved_list = self.virtual_auditor.resolve_open_signals(now_ms)
         if va_cfg.send_radar_outcomes_telegram:
             for res in resolved_list:
-                if not res.alerted_telegram:
+                # Evita respostas orfas: so notifica o resultado se o sinal foi de fato
+                # enfileirado no Telegram (regime/grade podem ter silenciado a emissao).
+                if not res.alerted_telegram or not self._radar_signal_was_queued(res.signal_id):
                     continue
                 r_txt = f"{res.outcome_r_net:+.2f}R" if res.outcome_r_net is not None else "N/A"
                 self.outbox.enqueue(
@@ -1130,18 +1133,17 @@ class QuantOrchestrator:
                 )
         return emitted, len(resolved_list)
 
-    def _execute_k93_shadow_audit_step(
-        self,
-        *,
-        now_ms: int,
-        cycle_close_ms: int,
-        aligned_frames: dict[str, pd.DataFrame],
-        regimes: dict[str, MarketRegime],
-        chameleon_executed: bool,
-        chameleon_symbol: Optional[str],
-        slot_occupied_before_step: bool,
-    ) -> None:
-        """Registra e resolve todos os candidatos K9.3 no universo completo (sem afetar execucao)."""
+    def _radar_signal_was_queued(self, signal_id: str) -> bool:
+        """True se existe um RADAR_SIGNAL no outbox para este sinal (ou seja, houve alerta individual)."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM telegram_outbox WHERE kind = 'RADAR_SIGNAL' AND reply_to_signal_id = ? LIMIT 1",
+                (str(signal_id),),
+            ).fetchone()
+        return row is not None
+
+    def _resolve_k93_open_candidates(self, now_ms: int) -> None:
+        """Resolve candidatos K9.3 OPEN (analitico). Falha de um registro nao afeta os demais."""
         with self.db.read() as conn:
             open_rows = conn.execute(
                 """
@@ -1155,50 +1157,75 @@ class QuantOrchestrator:
 
         for row in open_rows:
             cand_id = str(row["candidate_id"])
-            sym = str(row["symbol"])
-            sig_close_ms = int(row["signal_close_time_ms"])
-            entry_px = (
-                float(row["decision_ask_price"])
-                if row["decision_ask_price"] is not None
-                else float(row["candle_close_price"])
-            )
-            candle_rows = self._load_recent_1h_candle_rows(sym, sig_close_ms)
-            outcome = resolve_single_target_horizon(
-                signal_close_time_ms=sig_close_ms,
-                entry_price=entry_px,
-                stop_price=float(row["stop_price"]),
-                target_price=float(row["target_price"]),
-                time_barrier_end_ms=int(row["horizon_end_ms"]),
-                candles=candle_rows,
-                roundtrip_cost_pct=float(row["cost_roundtrip_pct"]),
-            )
-            if outcome.status == "OPEN":
-                continue
-            resolved_ts = int(outcome.resolved_at_ms if outcome.resolved_at_ms is not None else now_ms)
-            with self.db.write_tx() as conn:
-                conn.execute(
-                    """
-                    UPDATE k93_candidate_audit
-                    SET status = ?,
-                        same_candle_ambiguity = ?,
-                        resolved_at_ms = ?,
-                        outcome_r_gross = ?,
-                        outcome_r_net = ?,
-                        mfe_r = ?,
-                        mae_r = ?
-                    WHERE candidate_id = ?
-                    """,
-                    (
-                        outcome.status,
-                        1 if outcome.same_candle_ambiguity else 0,
-                        resolved_ts,
-                        outcome.r_gross,
-                        outcome.r_net,
-                        outcome.mfe_r,
-                        outcome.mae_r,
-                        cand_id,
-                    ),
+            try:
+                sym = str(row["symbol"])
+                sig_close_ms = int(row["signal_close_time_ms"])
+                entry_px = (
+                    float(row["decision_ask_price"])
+                    if row["decision_ask_price"] is not None
+                    else float(row["candle_close_price"])
                 )
+                candle_rows = self._load_recent_1h_candle_rows(sym, sig_close_ms)
+                outcome = resolve_single_target_horizon(
+                    signal_close_time_ms=sig_close_ms,
+                    entry_price=entry_px,
+                    stop_price=float(row["stop_price"]),
+                    target_price=float(row["target_price"]),
+                    time_barrier_end_ms=int(row["horizon_end_ms"]),
+                    candles=candle_rows,
+                    roundtrip_cost_pct=float(row["cost_roundtrip_pct"]),
+                )
+                if outcome.status == "OPEN":
+                    continue
+                # SAME_CANDLE_STOP e STOP conservador: a tabela guarda STOP + flag de ambiguidade.
+                status = "STOP" if outcome.status == "SAME_CANDLE_STOP" else outcome.status
+                ambiguity = 1 if (outcome.same_candle_ambiguity or outcome.status == "SAME_CANDLE_STOP") else 0
+                resolved_ts = int(outcome.resolved_at_ms if outcome.resolved_at_ms is not None else now_ms)
+                with self.db.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE k93_candidate_audit
+                        SET status = ?,
+                            same_candle_ambiguity = ?,
+                            resolved_at_ms = ?,
+                            outcome_r_gross = ?,
+                            outcome_r_net = ?,
+                            mfe_r = ?,
+                            mae_r = ?
+                        WHERE candidate_id = ?
+                        """,
+                        (
+                            status,
+                            ambiguity,
+                            resolved_ts,
+                            outcome.r_gross,
+                            outcome.r_net,
+                            outcome.mfe_r,
+                            outcome.mae_r,
+                            cand_id,
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "k93_candidate_audit resolve failed for %s (non-blocking): %s", cand_id, exc
+                )
+
+    def _execute_k93_shadow_audit_step(
+        self,
+        *,
+        now_ms: int,
+        cycle_close_ms: int,
+        aligned_frames: dict[str, pd.DataFrame],
+        regimes: dict[str, MarketRegime],
+        chameleon_executed: bool,
+        chameleon_symbol: Optional[str],
+        slot_occupied_before_step: bool,
+    ) -> None:
+        """Registra e resolve todos os candidatos K9.3 no universo completo (sem afetar execucao).
+
+        Puramente analitico: nunca escreve em trades/shadow_trades e isola falhas por registro.
+        """
+        self._resolve_k93_open_candidates(now_ms)
 
         execution_set = set(self.strategies_cfg.universe.symbols) - set(FORBIDDEN_EXECUTION_SYMBOLS)
         time_barrier_ms = (
@@ -1213,62 +1240,67 @@ class QuantOrchestrator:
             self.strategies_cfg.regimes_and_strategies.bull_trend_pullback
         )
         for sym, df_sym in aligned_frames.items():
-            if df_sym.empty:
-                continue
-            last_row = df_sym.iloc[-1]
-            sig_close_ms = int(last_row.get("close_time_ms", cycle_close_ms))
-            if sig_close_ms != cycle_close_ms:
-                continue
-            reg = regimes.get(sym, MarketRegime.TRANSITION)
-            intent = audit_strategy.evaluate_row(sym, last_row, reg)
-            if intent is None:
-                continue
-            candle_close_px = float(last_row["close"])
-            decision_ask_px: Optional[float] = None
-            anchor_drift_bps: Optional[float] = None
             try:
-                ask_val = float(self.public_client.get_book_ticker(sym).ask)
-                if ask_val > 0.0:
-                    decision_ask_px = ask_val
-                    if candle_close_px > 0.0:
-                        anchor_drift_bps = ((ask_val - candle_close_px) / candle_close_px) * 10_000.0
-            except Exception:
-                pass
-            rs_val = last_row.get("rs_12h")
-            rs_12h = float(rs_val) if rs_val is not None and pd.notna(rs_val) else None
-            universe_role = "EXECUTION" if sym in execution_set else "RADAR_ONLY"
-            was_winner = 1 if (chameleon_executed and chameleon_symbol == sym) else 0
-            cand_id = f"k93_{sym}_{sig_close_ms}"
-            with self.db.write_tx() as conn:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO k93_candidate_audit (
-                        candidate_id, symbol, universe_role, signal_close_time_ms, emitted_at_ms,
-                        regime_4h, rs_12h, was_slot_occupied, was_selected_winner,
-                        candle_close_price, decision_ask_price, anchor_drift_bps,
-                        stop_price, target_price, atr14, horizon_end_ms, cost_roundtrip_pct, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
-                    """,
-                    (
-                        cand_id,
-                        sym,
-                        universe_role,
-                        sig_close_ms,
-                        now_ms,
-                        reg.value,
-                        rs_12h,
-                        1 if slot_occupied_before_step else 0,
-                        was_winner,
-                        candle_close_px,
-                        decision_ask_px,
-                        anchor_drift_bps,
-                        float(intent.stop_price),
-                        float(intent.target_price),
-                        float(intent.atr14),
-                        sig_close_ms + time_barrier_ms,
-                        cost_roundtrip_pct,
-                    ),
-                )
+                if df_sym.empty:
+                    continue
+                last_row = df_sym.iloc[-1]
+                sig_close_ms = int(last_row.get("close_time_ms", cycle_close_ms))
+                if sig_close_ms != cycle_close_ms:
+                    continue
+                reg = regimes.get(sym, MarketRegime.TRANSITION)
+                intent = audit_strategy.evaluate_row(sym, last_row, reg)
+                if intent is None:
+                    continue
+                candle_close_px = float(last_row["close"])
+                decision_ask_px: Optional[float] = None
+                anchor_drift_bps: Optional[float] = None
+                try:
+                    ask_val = float(self.public_client.get_book_ticker(sym).ask)
+                    if ask_val > 0.0:
+                        decision_ask_px = ask_val
+                        if candle_close_px > 0.0:
+                            anchor_drift_bps = (
+                                (ask_val - candle_close_px) / candle_close_px
+                            ) * 10_000.0
+                except Exception:
+                    pass
+                rs_raw = float(intent.rs_vol_adjusted_12h)
+                rs_12h: Optional[float] = rs_raw if math.isfinite(rs_raw) else None
+                universe_role = "EXECUTION" if sym in execution_set else "RADAR_ONLY"
+                was_winner = 1 if (chameleon_executed and chameleon_symbol == sym) else 0
+                cand_id = f"k93_{sym}_{sig_close_ms}"
+                with self.db.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO k93_candidate_audit (
+                            candidate_id, symbol, universe_role, signal_close_time_ms, emitted_at_ms,
+                            regime_4h, rs_12h, was_slot_occupied, was_selected_winner,
+                            candle_close_price, decision_ask_price, anchor_drift_bps,
+                            stop_price, target_price, atr14, horizon_end_ms, cost_roundtrip_pct, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                        """,
+                        (
+                            cand_id,
+                            sym,
+                            universe_role,
+                            sig_close_ms,
+                            now_ms,
+                            reg.value,
+                            rs_12h,
+                            1 if slot_occupied_before_step else 0,
+                            was_winner,
+                            candle_close_px,
+                            decision_ask_px,
+                            anchor_drift_bps,
+                            float(intent.stop_price),
+                            float(intent.target_price),
+                            float(intent.atr_14),
+                            sig_close_ms + time_barrier_ms,
+                            cost_roundtrip_pct,
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning("k93_candidate_audit record failed for %s (non-blocking): %s", sym, exc)
 
     def _backfill_trade_radar_signal_id(
         self,

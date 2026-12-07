@@ -345,6 +345,15 @@ CREATE TABLE IF NOT EXISTS k93_candidate_audit (
 CREATE INDEX IF NOT EXISTS ix_k93_cand_open ON k93_candidate_audit(status) WHERE status = 'OPEN';
 ```
 
+Semântica de `k93_candidate_audit` (tabela **exploratória**, puramente analítica):
+
+- Nunca entra na decisão GO/HOLD/NO-GO da ADR-016, que conta apenas `shadow_trades` do universo de execução. Pares `RADAR_ONLY` usam o mesmo custo de ida e volta dos pares de execução, que tende a subestimar o custo real deles; reporte-os separadamente.
+- `rs_12h` guarda `rs_vol_adjusted_12h` do candidato (mesma chave de seleção do vencedor).
+- `SAME_CANDLE_STOP` do resolvedor é gravado como `status='STOP'` com `same_candle_ambiguity=1` (resolução conservadora).
+- Falhas por símbolo ou por registro `OPEN` são isoladas: geram `WARNING` sem traceback e não contam em `unhandled_errors`.
+
+Semântica de `virtual_signals.alerted_telegram`: `1` significa apenas "score total ≥ `min_score_to_alert_telegram`" (sinal oficial, entra no placar semanal). **Não** significa que o alerta individual foi enviado: regime/grade podem silenciá-lo. O `RADAR_OUTCOME` só é enfileirado se existir um `RADAR_SIGNAL` correspondente no `telegram_outbox`. Sinais com `ob_valid=0` só são gravados se atingirem 65 (limiar original), para não contaminar o grupo de controle `score_l4 = 0`.
+
 ## 5. Ciclo de vida de um sinal virtual (Radar)
 
 | `status` | Significado |
