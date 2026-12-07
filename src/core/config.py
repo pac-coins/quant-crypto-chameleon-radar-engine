@@ -352,6 +352,16 @@ class VirtualAuditorCfg(_Strict):
     track_all_alerts: bool
     cost_model: Literal["strategies.position_sizing"] = "strategies.position_sizing"
     send_weekly_scorecard_telegram: bool
+    record_all_l4_inspected: bool = True
+    min_score_to_record: int = Field(default=40, ge=0, le=100)
+    telegram_alert_min_grade: Literal["B", "A", "A+"] = "B"
+    telegram_alert_regimes: tuple[Literal["BEAR", "BULL", "SIDEWAYS", "TRANSITION"], ...] = (
+        "BEAR",
+        "BULL",
+        "SIDEWAYS",
+        "TRANSITION",
+    )
+    send_radar_outcomes_telegram: bool = True
 
 
 class AnalystConfig(_Strict):

@@ -32,6 +32,7 @@ class RadarSignal:
     features_snapshot: dict[str, object]
     orderbook: OrderbookInspection | None
     ob_ask_wall_before_t2: bool
+    alerted_telegram: bool = True
 
 
 def score_and_build_signal(
@@ -42,13 +43,15 @@ def score_and_build_signal(
     emitted_at_ms: int,
     analyst_cfg: AnalystConfig,
     strategies_cfg: StrategiesConfig,
+    min_score: int | None = None,
 ) -> RadarSignal | None:
     """Layer 5 Confluence Scorer: computes grade, targets, stop, and single cost model (C2-4)."""
     l5 = analyst_cfg.layer_5_scoring_and_targets
     score_l4 = ob.score_l4 if (ob is not None and ob.ob_valid) else 0
     score_total = min(100, l123.subtotal_l1_l3 + score_l4)
 
-    if score_total < l5.min_score_to_alert_telegram:
+    threshold = l5.min_score_to_alert_telegram if min_score is None else int(min_score)
+    if score_total < threshold:
         return None
 
     if score_total >= l5.grade_a_plus_min_score:
@@ -115,4 +118,5 @@ def score_and_build_signal(
         features_snapshot=dict(l123.features_snapshot),
         orderbook=ob,
         ob_ask_wall_before_t2=ob_ask_wall_before_t2,
+        alerted_telegram=(score_total >= l5.min_score_to_alert_telegram),
     )

@@ -80,3 +80,8 @@ virtual_auditor:
   track_all_alerts: true
   cost_model: "strategies.position_sizing"  # Custo único (ADR-009); substitui o fixo de 0.20%
   send_weekly_scorecard_telegram: true
+  record_all_l4_inspected: true
+  min_score_to_record: 40
+  telegram_alert_min_grade: "A"
+  telegram_alert_regimes: ["BULL"]
+  send_radar_outcomes_telegram: true

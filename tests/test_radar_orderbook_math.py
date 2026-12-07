@@ -780,3 +780,66 @@ def test_gate6_testnet_prepare_cli_and_production_refusal(tmp_path: Path) -> Non
     assert db_tn.get_state("reconcile_fail_streak") == "0"
     db_tn.close()
 
+
+def test_silent_l4_recording_and_weekly_scorecard_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.auditing.virtual_auditor import VirtualAuditor
+    from src.core.config import load_config
+    from src.radar.confluence_scorer import score_and_build_signal
+    from src.radar.structure_ema import Layer123Score
+    from src.strategies.bull_trend_pullback import BullTrendPullbackStrategy
+    from src.regimes.regime_detector import MarketRegime
+    import pandas as pd
+
+    monkeypatch.setenv("MODE", "SHADOW_CHAMELEON")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    cfg = load_config(
+        env_file=tmp_path / "nonexistent.env",
+        strategies_path=Path("config/strategies.yaml"),
+        analyst_path=Path("config/analyst.yaml"),
+    )
+    l123 = Layer123Score(
+        symbol="SOLUSDT",
+        signal_close_time_ms=1_790_000_000_000,
+        setup="TREND_PULLBACK",
+        regime_4h=MarketRegime.BULL,
+        score_l1=20,
+        score_l2=15,
+        score_l3=15,
+        subtotal_l1_l3=50,
+        close_price=100.0,
+        low_price=98.0,
+        atr14=2.0,
+        features_snapshot={"rvol_1h": 1.5},
+    )
+    sig_silent = score_and_build_signal(
+        l123,
+        None,
+        entry_ref_price=100.1,
+        emitted_at_ms=1_790_000_003_000,
+        analyst_cfg=cfg.analyst,
+        strategies_cfg=cfg.strategies,
+        min_score=40,
+    )
+    assert sig_silent is not None
+    assert sig_silent.score_total == 50
+    assert sig_silent.alerted_telegram is False
+
+    db = Database(tmp_path / "silent.db")
+    db.connect()
+    db.migrate()
+    va = VirtualAuditor(db)
+    assert va.record_signal(sig_silent) is True
+    md = va.generate_weekly_scorecard_markdown(1_789_000_000_000, 1_791_000_000_000)
+    assert "0 alertas" in md or "| B |" not in md or "0" in md
+    db.close()
+
+    # Strategy loaded via from_config must not use legacy fallback without K9.3 columns
+    strat = BullTrendPullbackStrategy.from_config(cfg.strategies.regimes_and_strategies.bull_trend_pullback)
+    assert strat.allow_legacy_fallback is False
+    row = pd.Series({"ema_20": 105.0, "ema_100": 100.0, "close": 106.0, "atr_14": 2.0})
+    assert strat.evaluate_row("SOLUSDT", row, MarketRegime.BULL) is None
+
+

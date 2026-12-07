@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS virtual_signals (
     ob_ask_wall_price     REAL, ob_ask_wall_notional REAL,
     ob_ask_wall_before_t2 INTEGER CHECK (ob_ask_wall_before_t2 IN (0,1)),
     telegram_message_id   INTEGER,
+    alerted_telegram      INTEGER NOT NULL DEFAULT 1 CHECK (alerted_telegram IN (0,1)),
     status                TEXT    NOT NULL DEFAULT 'OPEN'
                           CHECK (status IN ('OPEN','T1_THEN_T2','T1_THEN_STOP','T1_THEN_TIME','T2','STOP','TIME','INVALID_GAP')),
     same_candle_ambiguity INTEGER NOT NULL DEFAULT 0,
@@ -275,6 +276,36 @@ CREATE TABLE IF NOT EXISTS telegram_outbox (
     created_at_ms       INTEGER NOT NULL,
     sent_at_ms          INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS k93_candidate_audit (
+    candidate_id            TEXT    PRIMARY KEY,
+    symbol                  TEXT    NOT NULL,
+    universe_role           TEXT    NOT NULL CHECK (universe_role IN ('EXECUTION','RADAR_ONLY')),
+    signal_close_time_ms    INTEGER NOT NULL,
+    emitted_at_ms           INTEGER NOT NULL,
+    regime_4h               TEXT    NOT NULL,
+    rs_12h                  REAL,
+    was_slot_occupied       INTEGER NOT NULL DEFAULT 0 CHECK (was_slot_occupied IN (0,1)),
+    was_selected_winner     INTEGER NOT NULL DEFAULT 0 CHECK (was_selected_winner IN (0,1)),
+    candle_close_price      REAL    NOT NULL,
+    decision_ask_price      REAL,
+    anchor_drift_bps        REAL,
+    stop_price              REAL    NOT NULL,
+    target_price            REAL    NOT NULL,
+    atr14                   REAL    NOT NULL,
+    horizon_end_ms          INTEGER NOT NULL,
+    cost_roundtrip_pct      REAL    NOT NULL,
+    status                  TEXT    NOT NULL DEFAULT 'OPEN'
+                            CHECK (status IN ('OPEN','TARGET','STOP','TIME','INVALID_GAP')),
+    same_candle_ambiguity   INTEGER NOT NULL DEFAULT 0,
+    resolved_at_ms          INTEGER,
+    outcome_r_gross         REAL,
+    outcome_r_net           REAL,
+    mfe_r                   REAL,
+    mae_r                   REAL,
+    UNIQUE (symbol, signal_close_time_ms)
+);
+CREATE INDEX IF NOT EXISTS ix_k93_cand_open ON k93_candidate_audit(status) WHERE status = 'OPEN';
 """
 
 
@@ -457,6 +488,13 @@ class Database:
             ):
                 if col_name not in existing_shadow_cols:
                     tx.execute(f"ALTER TABLE shadow_trades ADD COLUMN {col_name} {col_def}")
+            existing_vs_cols = {
+                str(r[1]) for r in tx.execute("PRAGMA table_info(virtual_signals)").fetchall()
+            }
+            if "alerted_telegram" not in existing_vs_cols:
+                tx.execute(
+                    "ALTER TABLE virtual_signals ADD COLUMN alerted_telegram INTEGER NOT NULL DEFAULT 1"
+                )
             tx.execute(
                 "INSERT INTO schema_meta(key, value) VALUES ('version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

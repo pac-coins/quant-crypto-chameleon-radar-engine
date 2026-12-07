@@ -107,6 +107,56 @@ def _bootstrap_diff_ci95(
     return point, float(np.percentile(diffs, 2.5)), float(np.percentile(diffs, 97.5))
 
 
+def _cluster_bootstrap_diff_ci95(
+    rows_a: Sequence[dict[str, Any]],
+    rows_b: Sequence[dict[str, Any]],
+    *,
+    n_bootstraps: int = 500,
+    seed: int = 42,
+) -> tuple[Optional[float], Optional[float], Optional[float], int]:
+    """Cluster-aware bootstrap over (symbol, utc_day) to avoid intra-day autocorrelation bias."""
+    if not rows_a or not rows_b:
+        return None, None, None, 0
+
+    def _cluster_key(r: dict[str, Any]) -> tuple[str, int]:
+        return (str(r.get("symbol", "")), int(r.get("signal_close_time_ms", 0)) // 86_400_000)
+
+    clusters_a: dict[tuple[str, int], list[float]] = {}
+    clusters_b: dict[tuple[str, int], list[float]] = {}
+    for r in rows_a:
+        clusters_a.setdefault(_cluster_key(r), []).append(float(r["outcome_r_net"]))
+    for r in rows_b:
+        clusters_b.setdefault(_cluster_key(r), []).append(float(r["outcome_r_net"]))
+
+    all_keys = sorted(set(clusters_a.keys()) | set(clusters_b.keys()))
+    if not all_keys:
+        return None, None, None, 0
+
+    point = float(
+        np.mean([float(r["outcome_r_net"]) for r in rows_a])
+        - np.mean([float(r["outcome_r_net"]) for r in rows_b])
+    )
+    rng = np.random.default_rng(seed)
+    diffs: list[float] = []
+    n_clusters = len(all_keys)
+    for _ in range(n_bootstraps):
+        idx = rng.integers(0, n_clusters, size=n_clusters)
+        sa: list[float] = []
+        sb: list[float] = []
+        for k_i in idx:
+            key = all_keys[int(k_i)]
+            if key in clusters_a:
+                sa.extend(clusters_a[key])
+            if key in clusters_b:
+                sb.extend(clusters_b[key])
+        if sa and sb:
+            diffs.append(float(np.mean(sa) - np.mean(sb)))
+    if not diffs:
+        return point, None, None, n_clusters
+    arr = np.asarray(diffs, dtype=np.float64)
+    return point, float(np.percentile(arr, 2.5)), float(np.percentile(arr, 97.5)), n_clusters
+
+
 def _offline_ml_ablation(
     resolved_rows: Sequence[dict[str, Any]],
     *,
@@ -231,12 +281,65 @@ def _offline_ml_ablation(
     }
 
 
+def _summarize_k93_candidate_audit(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    *,
+    since_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    if "k93_candidate_audit" not in tables:
+        return {"status": "NOT_PRESENT"}
+    rows = [dict(r) for r in conn.execute("SELECT * FROM k93_candidate_audit").fetchall()]
+    if since_ms is not None:
+        rows = [r for r in rows if int(r["signal_close_time_ms"]) >= int(since_ms)]
+    open_cnt = sum(1 for r in rows if r["status"] == "OPEN")
+    gap_cnt = sum(1 for r in rows if r["status"] == "INVALID_GAP")
+    resolved = [
+        r
+        for r in rows
+        if r["status"] not in ("OPEN", "INVALID_GAP") and r["outcome_r_net"] is not None
+    ]
+    by_role = {
+        role: _group_stats(
+            [r["outcome_r_net"] for r in resolved if r["universe_role"] == role],
+            [r["mfe_r"] for r in resolved if r["universe_role"] == role],
+            [r["mae_r"] for r in resolved if r["universe_role"] == role],
+        )
+        for role in ("EXECUTION", "RADAR_ONLY")
+    }
+    drifts = [float(r["anchor_drift_bps"]) for r in rows if r["anchor_drift_bps"] is not None]
+    return {
+        "status": "PRESENT",
+        "total_candidates": len(rows),
+        "open_candidates": open_cnt,
+        "resolved_candidates": len(resolved),
+        "invalid_gap_candidates": gap_cnt,
+        "mean_anchor_drift_bps": round(sum(drifts) / len(drifts), 3) if drifts else None,
+        "by_universe_role": by_role,
+        "selected_winners": _group_stats(
+            [r["outcome_r_net"] for r in resolved if int(r["was_selected_winner"] or 0) == 1]
+        ),
+        "blocked_by_slot": _group_stats(
+            [r["outcome_r_net"] for r in resolved if int(r["was_slot_occupied"] or 0) == 1]
+        ),
+        "not_selected_free_slot": _group_stats(
+            [
+                r["outcome_r_net"]
+                for r in resolved
+                if int(r["was_slot_occupied"] or 0) == 0 and int(r["was_selected_winner"] or 0) == 0
+            ]
+        ),
+    }
+
+
 def generate_radar_ai_audit(
     *,
     db_path: Path,
     strategies_path: Path = Path("config/strategies.yaml"),
     min_l4_sample: int = 150,
     min_ablation_sample: int = 30,
+    since_ms: Optional[int] = None,
+    cooldown_hours: float = 0.0,
 ) -> dict[str, Any]:
     conn = _open_readonly(db_path)
     try:
@@ -277,7 +380,28 @@ def generate_radar_ai_audit(
             ).fetchall():
                 wall_counts[str(r["signal_id"])] = int(r["cnt"])
 
-        all_vs = [dict(r) for r in conn.execute("SELECT * FROM virtual_signals").fetchall()]
+        all_vs = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM virtual_signals ORDER BY signal_close_time_ms ASC").fetchall()
+        ]
+        if since_ms is not None:
+            all_vs = [r for r in all_vs if int(r["signal_close_time_ms"]) >= int(since_ms)]
+        filtered_out_cooldown = 0
+        if cooldown_hours > 0.0:
+            cooldown_ms = int(cooldown_hours * 3_600_000)
+            last_kept_by_sym: dict[str, int] = {}
+            deduped_vs: list[dict[str, Any]] = []
+            for r in all_vs:
+                sym = str(r["symbol"])
+                ts = int(r["signal_close_time_ms"])
+                prev_ts = last_kept_by_sym.get(sym)
+                if prev_ts is not None and (ts - prev_ts) < cooldown_ms:
+                    filtered_out_cooldown += 1
+                    continue
+                last_kept_by_sym[sym] = ts
+                deduped_vs.append(r)
+            all_vs = deduped_vs
+
         for r in all_vs:
             agg = snap_agg.get(str(r["signal_id"]), {})
             r["avg_spread_bps"] = agg.get("avg_spread_bps")
@@ -318,6 +442,35 @@ def generate_radar_ai_audit(
             [float(r["outcome_r_net"]) for r in l4_pos],
             [float(r["outcome_r_net"]) for r in l4_zero],
         )
+        c_pt, c_lo, c_hi, c_n = _cluster_bootstrap_diff_ci95(l4_pos, l4_zero)
+
+        stratified_by_l1_l3: dict[str, Any] = {}
+        for label, lo_s, hi_s in (
+            ("40_54", 40, 54),
+            ("55_64", 55, 64),
+            ("65_plus", 65, 999),
+        ):
+            bucket = [
+                r
+                for r in resolved
+                if lo_s <= (int(r["score_l1"] or 0) + int(r["score_l2"] or 0) + int(r["score_l3"] or 0)) <= hi_s
+            ]
+            b_pos = [r for r in bucket if int(r["ob_valid"] or 0) == 1 and int(r["score_l4"] or 0) > 0]
+            b_zero = [r for r in bucket if int(r["score_l4"] or 0) == 0]
+            bd_pt, bd_lo, bd_hi = _bootstrap_diff_ci95(
+                [float(r["outcome_r_net"]) for r in b_pos],
+                [float(r["outcome_r_net"]) for r in b_zero],
+            )
+            stratified_by_l1_l3[label] = {
+                "n": len(bucket),
+                "score_l4_gt_0": _group_stats([r["outcome_r_net"] for r in b_pos]),
+                "score_l4_eq_0": _group_stats([r["outcome_r_net"] for r in b_zero]),
+                "delta_l4_pos_vs_zero": {
+                    "mean_diff": round(bd_pt, 4) if bd_pt is not None else None,
+                    "ci95_lo": round(bd_lo, 4) if bd_lo is not None else None,
+                    "ci95_hi": round(bd_hi, 4) if bd_hi is not None else None,
+                },
+            }
 
         if len(l4_valid) < int(min_l4_sample):
             l4_verdict = "INSUFFICIENT_SAMPLE"
@@ -388,13 +541,26 @@ def generate_radar_ai_audit(
                     "ci95_lo": round(delta_lo, 4) if delta_lo is not None else None,
                     "ci95_hi": round(delta_hi, 4) if delta_hi is not None else None,
                 },
+                "cluster_bootstrap_delta_l4_pos_vs_zero": {
+                    "clusters": c_n,
+                    "mean_diff": round(c_pt, 4) if c_pt is not None else None,
+                    "ci95_lo": round(c_lo, 4) if c_lo is not None else None,
+                    "ci95_hi": round(c_hi, 4) if c_hi is not None else None,
+                },
+                "stratified_by_l1_l3": stratified_by_l1_l3,
                 "obi_bullish_ge_0_18": _group_stats([r["outcome_r_net"] for r in obi_bull]),
                 "obi_nonbullish": _group_stats([r["outcome_r_net"] for r in obi_nonbull]),
                 "ask_wall_before_t2": _group_stats([r["outcome_r_net"] for r in ask_wall_yes]),
                 "no_ask_wall_before_t2": _group_stats([r["outcome_r_net"] for r in ask_wall_no]),
             },
+            "filters": {
+                "since_ms": since_ms,
+                "cooldown_hours": float(cooldown_hours),
+                "filtered_out_cooldown": filtered_out_cooldown,
+            },
             "chameleon_radar_convergence": convergence,
             "ml_judge_l4_ablation": ml_ablation,
+            "k93_candidate_audit": _summarize_k93_candidate_audit(conn, tables, since_ms=since_ms),
         }
     finally:
         conn.close()
@@ -427,6 +593,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Path to strategies.yaml.",
     )
     parser.add_argument("--min-l4-sample", type=int, default=150)
+    parser.add_argument("--since-ms", type=int, default=None)
+    parser.add_argument("--cooldown-hours", type=float, default=0.0)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -434,6 +602,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         db_path=args.db,
         strategies_path=args.strategies,
         min_l4_sample=args.min_l4_sample,
+        since_ms=args.since_ms,
+        cooldown_hours=args.cooldown_hours,
     )
     print(format_audit_table(rep))
     if args.json_out is not None:

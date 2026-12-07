@@ -56,6 +56,7 @@ class BullTrendPullbackStrategy(BaseStrategy):
         min_rs_12h: float = 1.40,
         require_beat_btc_rs_12h: bool = True,
         veto_if_btc_bear: bool = True,
+        allow_legacy_fallback: bool = True,
     ) -> None:
         self.enabled = enabled
         self.ema_fast_1h = ema_fast_1h
@@ -72,6 +73,7 @@ class BullTrendPullbackStrategy(BaseStrategy):
         self.min_rs_12h = min_rs_12h
         self.require_beat_btc_rs_12h = require_beat_btc_rs_12h
         self.veto_if_btc_bear = veto_if_btc_bear
+        self.allow_legacy_fallback = allow_legacy_fallback
 
     @classmethod
     def from_config(cls, cfg: BullTrendPullbackCfg) -> BullTrendPullbackStrategy:
@@ -90,6 +92,7 @@ class BullTrendPullbackStrategy(BaseStrategy):
             min_rs_12h=cfg.min_rs_12h,
             require_beat_btc_rs_12h=cfg.require_beat_btc_rs_12h,
             veto_if_btc_bear=cfg.veto_if_btc_bear,
+            allow_legacy_fallback=False,
         )
 
     @property
@@ -205,6 +208,8 @@ class BullTrendPullbackStrategy(BaseStrategy):
             if require_order_flow_filter and not (of_delta > 0.0 and tbr >= 0.55):
                 return None
         else:
+            if not self.allow_legacy_fallback:
+                return None
             # Fallback compatível com testes unitários sintéticos de linha isolada
             if not (ema_fast > ema_slow and close_p > ema_slow):
                 return None

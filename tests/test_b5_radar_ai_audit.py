@@ -186,6 +186,67 @@ def test_b5_radar_ai_audit_readonly_ablation_convergence_and_verdict(tmp_path: P
 
         tbl = format_audit_table(rep_eval)
         assert "PROMISING" in tbl
+        assert "cluster_bootstrap_delta_l4_pos_vs_zero" in rep_eval["layer4_ablation"]
+        assert "stratified_by_l1_l3" in rep_eval["layer4_ablation"]
+        assert "55_64" in rep_eval["layer4_ablation"]["stratified_by_l1_l3"]
+        assert rep_eval["k93_candidate_audit"]["status"] == "PRESENT"
+
+        rep_cd = generate_radar_ai_audit(db_path=db_path, cooldown_hours=4.0)
+        assert rep_cd["filters"]["cooldown_hours"] == 4.0
+        assert rep_cd["filters"]["filtered_out_cooldown"] > 0
+        assert rep_cd["summary"]["resolved_signals"] < 60
     finally:
         os.chmod(ro_dir, stat.S_IRWXU)
         os.chmod(db_path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_b5_k93_candidate_audit_summary(tmp_path: Path) -> None:
+    db_path = tmp_path / "k93_audit.db"
+    db = Database(db_path)
+    db.connect()
+    db.migrate()
+    base_ms = 1_790_000_000_000
+    with db.write_tx() as conn:
+        for idx, (sym, role, occ, win, r_net) in enumerate(
+            [
+                ("SOLUSDT", "EXECUTION", 0, 1, 1.8),
+                ("SUIUSDT", "RADAR_ONLY", 1, 0, 1.2),
+            ]
+        ):
+            conn.execute(
+                """
+                INSERT INTO k93_candidate_audit (
+                    candidate_id, symbol, universe_role, signal_close_time_ms, emitted_at_ms,
+                    regime_4h, rs_12h, was_slot_occupied, was_selected_winner,
+                    candle_close_price, decision_ask_price, anchor_drift_bps,
+                    stop_price, target_price, atr14, horizon_end_ms, cost_roundtrip_pct,
+                    status, same_candle_ambiguity, resolved_at_ms, outcome_r_gross, outcome_r_net, mfe_r, mae_r
+                ) VALUES (?, ?, ?, ?, ?, 'BULL', 2.0, ?, ?, 100.0, 100.05, 5.0, 95.0, 110.0, 2.0, ?, 0.0021,
+                          'TARGET', 0, ?, ?, ?, 2.1, -0.2)
+                """,
+                (
+                    f"k93_{sym}_{idx}",
+                    sym,
+                    role,
+                    base_ms + idx * 3_600_000,
+                    base_ms + idx * 3_600_000 + 3000,
+                    occ,
+                    win,
+                    base_ms + (idx + 72) * 3_600_000,
+                    base_ms + (idx + 5) * 3_600_000,
+                    r_net + 0.05,
+                    r_net,
+                ),
+            )
+    db.close()
+
+    rep = generate_radar_ai_audit(db_path=db_path)
+    k93 = rep["k93_candidate_audit"]
+    assert k93["status"] == "PRESENT"
+    assert k93["total_candidates"] == 2
+    assert k93["resolved_candidates"] == 2
+    assert k93["mean_anchor_drift_bps"] == 5.0
+    assert k93["by_universe_role"]["EXECUTION"]["n"] == 1
+    assert k93["by_universe_role"]["RADAR_ONLY"]["n"] == 1
+    assert k93["selected_winners"]["n"] == 1
+    assert k93["blocked_by_slot"]["n"] == 1

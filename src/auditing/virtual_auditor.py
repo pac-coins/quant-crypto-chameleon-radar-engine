@@ -24,6 +24,7 @@ class ResolvedVirtualSignal:
     mae_r: float | None
     same_candle_ambiguity: bool
     resolved_at_ms: int
+    alerted_telegram: bool = True
 
 
 class VirtualAuditor:
@@ -48,8 +49,8 @@ class VirtualAuditor:
                         ob_valid, ob_band_eff_pct, ob_obi_mean,
                         ob_bid_wall_price, ob_bid_wall_notional,
                         ob_ask_wall_price, ob_ask_wall_notional, ob_ask_wall_before_t2,
-                        status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                        alerted_telegram, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
                     """,
                     (
                         sig.signal_id,
@@ -81,6 +82,7 @@ class VirtualAuditor:
                         ob.ask_wall_price if ob is not None else None,
                         ob.ask_wall_notional if ob is not None else None,
                         1 if sig.ob_ask_wall_before_t2 else 0,
+                        1 if sig.alerted_telegram else 0,
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -149,7 +151,8 @@ class VirtualAuditor:
             open_rows = conn.execute(
                 """
                 SELECT signal_id, symbol, grade, signal_close_time_ms, entry_ref_price,
-                       stop_price, target1_price, target2_price, horizon_end_ms, cost_roundtrip_pct
+                       stop_price, target1_price, target2_price, horizon_end_ms, cost_roundtrip_pct,
+                       alerted_telegram
                 FROM virtual_signals
                 WHERE status = 'OPEN'
                 ORDER BY signal_close_time_ms ASC
@@ -222,6 +225,7 @@ class VirtualAuditor:
                         mae_r=None,
                         same_candle_ambiguity=False,
                         resolved_at_ms=int(now_ms),
+                        alerted_telegram=bool(int(row["alerted_telegram"])),
                     )
                 )
                 continue
@@ -277,6 +281,7 @@ class VirtualAuditor:
                     mae_r=outcome.mae_r,
                     same_candle_ambiguity=outcome.same_candle_ambiguity,
                     resolved_at_ms=resolved_ts,
+                    alerted_telegram=bool(int(row["alerted_telegram"])),
                 )
             )
         return resolved
@@ -288,7 +293,7 @@ class VirtualAuditor:
                 """
                 SELECT grade, status, outcome_r_net
                 FROM virtual_signals
-                WHERE emitted_at_ms >= ? AND emitted_at_ms <= ?
+                WHERE emitted_at_ms >= ? AND emitted_at_ms <= ? AND alerted_telegram = 1
                 """,
                 (int(since_ms), int(until_ms)),
             ).fetchall()
