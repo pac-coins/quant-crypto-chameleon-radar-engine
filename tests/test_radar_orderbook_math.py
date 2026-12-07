@@ -833,7 +833,8 @@ def test_silent_l4_recording_and_weekly_scorecard_filtering(
     va = VirtualAuditor(db)
     assert va.record_signal(sig_silent) is True
     md = va.generate_weekly_scorecard_markdown(1_789_000_000_000, 1_791_000_000_000)
-    assert "0 alertas" in md or "| B |" not in md or "0" in md
+    # Sinal silencioso (score 50 < 65, alerted_telegram=0) nao pode entrar no placar semanal.
+    assert "- **Total Signals:** 0" in md
     db.close()
 
     # Strategy loaded via from_config must not use legacy fallback without K9.3 columns
